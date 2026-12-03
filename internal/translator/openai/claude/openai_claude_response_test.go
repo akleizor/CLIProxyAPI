@@ -1252,8 +1252,8 @@ func TestStreaming_ReasoningFieldEmitsThinkingDelta(t *testing.T) {
 			thinkingDeltas = append(thinkingDeltas, ojson.Get(e.Payload, "delta.thinking").String())
 		}
 	}
-	if len(thinkingDeltas) != 1 || thinkingDeltas[0] != "I am thinking" {
-		t.Fatalf("expected 1 thinking delta 'I am thinking', got %v", thinkingDeltas)
+	if len(thinkingDeltas) != 2 || thinkingDeltas[0] != "I am thinking" || thinkingDeltas[1] != "." {
+		t.Fatalf("expected reasoning followed by its signature carrier, got %v", thinkingDeltas)
 	}
 }
 
@@ -1287,8 +1287,8 @@ func TestStreaming_ReasoningDetailsOnlyEmitsThinkingDelta(t *testing.T) {
 			thinkingDeltas = append(thinkingDeltas, ojson.Get(e.Payload, "delta.thinking").String())
 		}
 	}
-	if len(thinkingDeltas) != 1 || thinkingDeltas[0] != "Only details thinking" {
-		t.Fatalf("expected 1 thinking delta 'Only details thinking', got %v", thinkingDeltas)
+	if len(thinkingDeltas) != 2 || thinkingDeltas[0] != "Only details thinking" || thinkingDeltas[1] != "." {
+		t.Fatalf("expected reasoning followed by its signature carrier, got %v", thinkingDeltas)
 	}
 }
 
@@ -1475,8 +1475,8 @@ const streamFlagTestChunk = `data: {"id":"chatcmpl_1","model":"test-model","crea
 func TestConvertOpenAIResponseToClaude_StreamFlagResolvedOncePerStream(t *testing.T) {
 	var param any
 	first := ConvertOpenAIResponseToClaude(context.Background(), "test-model", []byte(`{"model":"m","stream":true}`), nil, []byte(streamFlagTestChunk), &param)
-	if !bytes.Contains(bytes.Join(first, nil), []byte("content_block_delta")) {
-		t.Fatalf("expected streaming events on first chunk, got %q", bytes.Join(first, nil))
+	if !bytes.Contains(bytes.Join(first, nil), []byte("message_start")) {
+		t.Fatalf("expected streaming message_start before the buffered text, got %q", bytes.Join(first, nil))
 	}
 
 	// An empty original request on subsequent chunks would parse as non-streaming if re-read.
@@ -1489,8 +1489,8 @@ func TestConvertOpenAIResponseToClaude_StreamFlagResolvedOncePerStream(t *testin
 func TestConvertOpenAIResponseToClaude_ToolNameMapResolvedOnceWhenNoTools(t *testing.T) {
 	var param any
 	first := ConvertOpenAIResponseToClaude(context.Background(), "test-model", []byte(`{"model":"m","stream":true}`), nil, []byte(streamFlagTestChunk), &param)
-	if !bytes.Contains(bytes.Join(first, nil), []byte("content_block_delta")) {
-		t.Fatalf("expected streaming events on first chunk, got %q", bytes.Join(first, nil))
+	if !bytes.Contains(bytes.Join(first, nil), []byte("message_start")) {
+		t.Fatalf("expected streaming message_start before the buffered text, got %q", bytes.Join(first, nil))
 	}
 
 	// Even when the first chunk resolved ToolNameMap to nil (no tools in request),

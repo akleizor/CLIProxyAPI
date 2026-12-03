@@ -197,6 +197,7 @@ func loadModelsFromBytes(data []byte, source string) error {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return fmt.Errorf("%s: decode models catalog: %w", source, err)
 	}
+	mergeEmbeddedAntigravityModels(&parsed)
 	if err := validateModelsCatalog(&parsed); err != nil {
 		return fmt.Errorf("%s: validate models catalog: %w", source, err)
 	}
@@ -205,6 +206,37 @@ func loadModelsFromBytes(data []byte, source string) error {
 	modelsCatalogStore.data = &parsed
 	modelsCatalogStore.mu.Unlock()
 	return nil
+}
+
+// mergeEmbeddedAntigravityModels keeps the Antigravity models shipped in the
+// embedded catalog when a remote catalog refresh arrives without them. Google
+// ships new families (gemini-4, orchestrators) before the published catalog
+// catches up, and a model missing here cannot be routed to any auth.
+func mergeEmbeddedAntigravityModels(parsed *staticModelsJSON) {
+	if parsed == nil || len(embeddedModelsJSON) == 0 {
+		return
+	}
+	var embedded staticModelsJSON
+	if err := json.Unmarshal(embeddedModelsJSON, &embedded); err != nil {
+		return
+	}
+	known := make(map[string]struct{}, len(parsed.Antigravity))
+	for _, model := range parsed.Antigravity {
+		if model == nil {
+			continue
+		}
+		known[strings.ToLower(strings.TrimSpace(model.ID))] = struct{}{}
+	}
+	for _, model := range embedded.Antigravity {
+		if model == nil {
+			continue
+		}
+		if _, ok := known[strings.ToLower(strings.TrimSpace(model.ID))]; ok {
+			continue
+		}
+		known[strings.ToLower(strings.TrimSpace(model.ID))] = struct{}{}
+		parsed.Antigravity = append(parsed.Antigravity, model)
+	}
 }
 
 func getModels() *staticModelsJSON {

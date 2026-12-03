@@ -34,8 +34,12 @@ type ConvertOpenAIResponseToAnthropicParams struct {
 	SawToolCall bool
 	// Content accumulator for streaming
 	ContentAccumulator strings.Builder
+	// Hold the final text chunk until any trailing signature has arrived.
+	PendingText string
 	// Tool calls accumulator for streaming
 	ToolCallsAccumulator map[int]*ToolCallAccumulator
+	// Preserve opaque upstream entries in arrival order for assistant replay.
+	ReasoningDetails [][]byte
 	// Track if text content block has been started
 	TextContentBlockStarted bool
 	// Track if thinking content block has been started
@@ -52,9 +56,9 @@ type ConvertOpenAIResponseToAnthropicParams struct {
 	MessageStopSent bool
 	// Tool call content block index mapping
 	ToolCallBlockIndexes map[int]int
-	// OmittedToolCallIndexes maps a chunk-local tool_calls array position to the
-	// active accumulator key when the upstream omits tool_calls[].index.
-	OmittedToolCallIndexes map[int]int
+	// ToolCallIndexes maps upstream indexes (or array positions if omitted) to
+	// active accumulators, which can differ when an upstream reuses an index.
+	ToolCallIndexes map[int]int
 	// Index assigned to text content block
 	TextContentBlockIndex int
 	// Index assigned to thinking content block
@@ -247,6 +251,12 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 			// Don't send content_block_start for text here - wait for actual content
 		}
 
+		if details := delta.Get("reasoning_details"); details.IsArray() {
+			for _, detail := range details.Array() {
+				param.ReasoningDetails = append(param.ReasoningDetails, []byte(detail.Raw))
+			}
+		}
+
 		// Handle reasoning content delta
 		for _, reasoningText := range collectOpenAIObjectReasoningTexts(delta) {
 			emitStreamingThinkingDelta(param, reasoningText, &results)
@@ -287,29 +297,27 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 					incomingID = id.String()
 				}
 
-				index := int(toolCall.Get("index").Int())
+				sourceIndex := int(toolCall.Get("index").Int())
 				if !toolCall.Get("index").Exists() {
-					pos := int(arrayIndex.Int())
-					index = pos
-					if param.OmittedToolCallIndexes != nil {
-						if mapped, ok := param.OmittedToolCallIndexes[pos]; ok {
-							index = mapped
+					sourceIndex = int(arrayIndex.Int())
+				}
+				if param.ToolCallIndexes == nil {
+					param.ToolCallIndexes = make(map[int]int)
+				}
+				index, mapped := param.ToolCallIndexes[sourceIndex]
+				if !mapped {
+					index = sourceIndex
+				}
+				if existing := param.ToolCallsAccumulator[index]; existing != nil &&
+					(!mapped || (incomingID != "" && existing.ID != "" && existing.ID != incomingID)) {
+					// Reused upstream indexes must not join arguments from distinct calls.
+					for k := range param.ToolCallsAccumulator {
+						if k >= index {
+							index = k + 1
 						}
-					}
-					if existing, exists := param.ToolCallsAccumulator[index]; exists && existing != nil && incomingID != "" && existing.ID != "" && existing.ID != incomingID {
-						nextIndex := index + 1
-						for k := range param.ToolCallsAccumulator {
-							if k >= nextIndex {
-								nextIndex = k + 1
-							}
-						}
-						index = nextIndex
-						if param.OmittedToolCallIndexes == nil {
-							param.OmittedToolCallIndexes = make(map[int]int)
-						}
-						param.OmittedToolCallIndexes[pos] = index
 					}
 				}
+				param.ToolCallIndexes[sourceIndex] = index
 
 				// Initialize accumulator if needed
 				if _, exists := param.ToolCallsAccumulator[index]; !exists {
@@ -400,7 +408,7 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 	// Content chunks with finish_reason and preliminary usage must not emit message_delta early,
 	// because authoritative token counts (such as cached_tokens) can arrive in the trailing usage-only chunk.
 	isTrailingUsageChunk := hasUsage && !root.Get("choices.0").Exists() &&
-		(param.FinishReason != "" || param.SawToolCall || param.TextContentBlockStarted || param.ThinkingContentBlockStarted || param.ContentAccumulator.Len() > 0 || len(param.InterleavedContentChunks) > 0)
+		(param.FinishReason != "" || param.SawToolCall || param.TextContentBlockStarted || param.ThinkingContentBlockStarted || param.ContentAccumulator.Len() > 0 || param.PendingText != "" || len(param.InterleavedContentChunks) > 0)
 
 	if !param.MessageDeltaSent && isTrailingUsageChunk {
 		finalizeOpenAIAnthropicContentBlocks(param, &results)
@@ -438,6 +446,9 @@ func convertOpenAINonStreamingToAnthropic(rawJSON []byte) [][]byte {
 	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() && len(choices.Array()) > 0 {
 		choice := choices.Array()[0] // Take first choice
 		var contentBlocks [][]byte
+		if block := reasoningDetailsBlock(choice.Get("message.reasoning_details")); block != nil {
+			contentBlocks = append(contentBlocks, block)
+		}
 
 		for _, reasoningText := range collectOpenAIObjectReasoningTexts(choice.Get("message")) {
 			if strings.TrimSpace(reasoningText) == "" {
@@ -563,6 +574,7 @@ func emitStreamingThinkingDelta(param *ConvertOpenAIResponseToAnthropicParams, r
 	if reasoningText == "" {
 		return
 	}
+	flushPendingText(param, results)
 	// Anthropic rejects whitespace-only thinking blocks, so whitespace may only extend an open one.
 	if param.OpenToolCallIndex != -1 {
 		if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "thinking" {
@@ -600,9 +612,33 @@ func emitStreamingTextDelta(param *ConvertOpenAIResponseToAnthropicParams, text 
 	if text == "" {
 		return
 	}
-	if param.OpenToolCallIndex != -1 {
-		// Tool call content block is currently active on the wire.
-		// Buffer this text so content blocks remain strictly sequential.
+	flushPendingText(param, results)
+	param.PendingText = strings.Clone(text)
+}
+
+// FlushOpenAIResponseToClaude preserves pending text before a stream error, without completing the message.
+func FlushOpenAIResponseToClaude(param any) [][]byte {
+	state, ok := param.(*ConvertOpenAIResponseToAnthropicParams)
+	if !ok || state == nil {
+		return nil
+	}
+	var results [][]byte
+	flushPendingText(state, &results)
+	return results
+}
+
+func flushPendingText(param *ConvertOpenAIResponseToAnthropicParams, results *[][]byte) {
+	text := param.PendingText
+	param.PendingText = ""
+	emitStreamingTextDeltaNow(param, text, results)
+}
+
+func emitStreamingTextDeltaNow(param *ConvertOpenAIResponseToAnthropicParams, text string, results *[][]byte) {
+	if text == "" {
+		return
+	}
+	if param.OpenToolCallIndex != -1 || len(param.ReasoningDetails) > 0 {
+		// Keep blocks sequential and the final text after its signature carrier.
 		if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "text" {
 			param.InterleavedContentChunks[n-1].Text += text
 		} else {
@@ -784,6 +820,7 @@ func stopTextContentBlock(param *ConvertOpenAIResponseToAnthropicParams, results
 }
 
 func emitToolUseStart(param *ConvertOpenAIResponseToAnthropicParams, openAIToolIndex int, accumulator *ToolCallAccumulator, results *[][]byte) {
+	flushPendingText(param, results)
 	stopThinkingContentBlock(param, results)
 	stopTextContentBlock(param, results)
 
@@ -895,6 +932,13 @@ func finalizeOpenAIAnthropicContentBlocks(param *ConvertOpenAIResponseToAnthropi
 	if param == nil {
 		return
 	}
+	var finalText string
+	if len(param.ReasoningDetails) > 0 && param.OpenToolCallIndex == -1 {
+		finalText = param.PendingText
+		param.PendingText = ""
+	} else {
+		flushPendingText(param, results)
+	}
 	stopThinkingContentBlock(param, results)
 	stopTextContentBlock(param, results)
 
@@ -912,7 +956,19 @@ func finalizeOpenAIAnthropicContentBlocks(param *ConvertOpenAIResponseToAnthropi
 		}
 		param.ContentBlocksStopped = true
 
+		if len(param.ReasoningDetails) > 0 {
+			block := reasoningDetailsBlock(ojson.ParseBytes(translatorcommon.JoinRawArray(param.ReasoningDetails)))
+			emitStreamingThinkingDelta(param, ".", results)
+			delta := ojson.NewDocString(`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}`)
+			_ = delta.Set("index", param.ThinkingContentBlockIndex)
+			_ = delta.Set("delta.signature", ojson.GetBytes(block, "signature").String())
+			*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", delta.Bytes(), 2))
+			stopThinkingContentBlock(param, results)
+			param.ReasoningDetails = nil
+		}
 		emitBufferedInterleavedContent(param, results)
+		emitStreamingTextDeltaNow(param, finalText, results)
+		stopTextContentBlock(param, results)
 	}
 }
 
@@ -971,6 +1027,9 @@ func ConvertOpenAIResponseToClaudeNonStream(_ context.Context, _ string, origina
 		finishReason = choice.Get("finish_reason").String()
 
 		if message := choice.Get("message"); message.Exists() {
+			if block := reasoningDetailsBlock(message.Get("reasoning_details")); block != nil {
+				blocks = append(blocks, block)
+			}
 			for _, reasoningText := range collectOpenAIObjectReasoningTexts(message) {
 				if strings.TrimSpace(reasoningText) == "" {
 					continue
