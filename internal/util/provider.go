@@ -75,7 +75,27 @@ func GetProviderName(modelName string) []string {
 		return providers
 	}
 
+	// Antigravity ships new model families ahead of the published catalog, so an
+	// unknown gemini-4 or orchestrator name would be unroutable until the remote
+	// models.json catches up. Route those families to Antigravity directly.
+	if provider, ok := antigravityFamilyFallback(modelName); ok {
+		appendProvider(provider)
+	}
+
 	return providers
+}
+
+// antigravityFamilyFallback recognises model families served by the Antigravity
+// provider even when the model registry has no entry for them yet.
+func antigravityFamilyFallback(modelName string) (string, bool) {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.HasPrefix(name, "gemini-4-"),
+		strings.HasPrefix(name, "gemini-4"),
+		strings.HasPrefix(name, "gemini-pro-orchestrator"):
+		return "antigravity", true
+	}
+	return "", false
 }
 
 // ResolveAutoModel resolves the "auto" model name to an actual available model.

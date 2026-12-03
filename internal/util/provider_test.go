@@ -59,3 +59,19 @@ func TestMaskSensitiveHeaderValueMasksCookiesAndSecrets(t *testing.T) {
 		t.Fatalf("MaskSensitiveHeaderValue(X-Request-Id) = %q, want unchanged", got)
 	}
 }
+
+// TestGetProviderNameAntigravityFamilyFallback keeps new Antigravity model
+// families routable before the published catalog lists them.
+func TestGetProviderNameAntigravityFamilyFallback(t *testing.T) {
+	cases := []string{
+		"gemini-4-neon-high",
+		"gemini-4-hydrogen-medium",
+		"gemini-pro-orchestrator-neon",
+	}
+	for _, model := range cases {
+		providers := util.GetProviderName(model)
+		if len(providers) != 1 || providers[0] != "antigravity" {
+			t.Fatalf("GetProviderName(%q) = %v, want [antigravity]", model, providers)
+		}
+	}
+}
