@@ -334,7 +334,7 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 					accumulator.ID = strings.Clone(incomingID)
 				}
 				if ec := toolCall.Get("extra_content"); ec.Exists() && ec.IsObject() {
-					accumulator.ExtraContent = bytes.Clone([]byte(ec.Raw))
+					accumulator.ExtraContent = []byte(ec.Raw)
 				}
 
 				// Handle function name and arguments
@@ -450,13 +450,7 @@ func convertOpenAINonStreamingToAnthropic(rawJSON []byte) [][]byte {
 	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() && len(choices.Array()) > 0 {
 		choice := choices.Array()[0] // Take first choice
 		var contentBlocks [][]byte
-		var rdRaw [][]byte
-		if rd := choice.Get("message.reasoning_details"); rd.IsArray() {
-			for _, item := range rd.Array() {
-				rdRaw = append(rdRaw, []byte(item.Raw))
-			}
-		}
-		if block := reasoningCarrierBlock(rdRaw, collectToolCallExtraContents(choice.Get("message.tool_calls"))); block != nil {
+		if block := reasoningCarrierBlock(rawReasoningDetails(choice.Get("message.reasoning_details")), collectToolCallExtraContents(choice.Get("message.tool_calls"))); block != nil {
 			contentBlocks = append(contentBlocks, block)
 		}
 
@@ -969,11 +963,11 @@ func finalizeOpenAIAnthropicContentBlocks(param *ConvertOpenAIResponseToAnthropi
 		param.ContentBlocksStopped = true
 
 		if hasCarrier {
-			if block := reasoningCarrierBlock(param.ReasoningDetails, toolExtras); block != nil {
+			if sig := reasoningCarrierSignature(param.ReasoningDetails, toolExtras); sig != "" {
 				emitStreamingThinkingDelta(param, ".", results)
 				delta := ojson.NewDocString(`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}`)
 				_ = delta.Set("index", param.ThinkingContentBlockIndex)
-				_ = delta.Set("delta.signature", ojson.GetBytes(block, "signature").String())
+				_ = delta.Set("delta.signature", sig)
 				*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", delta.Bytes(), 2))
 				stopThinkingContentBlock(param, results)
 			}
@@ -1040,13 +1034,7 @@ func ConvertOpenAIResponseToClaudeNonStream(_ context.Context, _ string, origina
 		finishReason = choice.Get("finish_reason").String()
 
 		if message := choice.Get("message"); message.Exists() {
-			var rdRaw [][]byte
-			if rd := message.Get("reasoning_details"); rd.IsArray() {
-				for _, item := range rd.Array() {
-					rdRaw = append(rdRaw, []byte(item.Raw))
-				}
-			}
-			if block := reasoningCarrierBlock(rdRaw, collectToolCallExtraContents(message.Get("tool_calls"))); block != nil {
+			if block := reasoningCarrierBlock(rawReasoningDetails(message.Get("reasoning_details")), collectToolCallExtraContents(message.Get("tool_calls"))); block != nil {
 				blocks = append(blocks, block)
 			}
 			for _, reasoningText := range collectOpenAIObjectReasoningTexts(message) {

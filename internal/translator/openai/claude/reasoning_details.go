@@ -1,43 +1,41 @@
 package claude
 
 import (
-	"bytes"
 	"strings"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-const (
-	reasoningDetailsSignaturePrefix = "cliproxy-reasoning-details:"
-	geminiSkipThoughtSignature      = "skip_thought_signature_validator"
-)
+const reasoningDetailsSignaturePrefix = "cliproxy-reasoning-details:"
 
 type toolCallExtraContent struct {
 	ID           string
 	ExtraContent []byte
 }
 
-func reasoningDetailsBlock(details ojson.Result) []byte {
-	if !details.IsArray() || len(details.Array()) == 0 {
+func rawReasoningDetails(details ojson.Result) [][]byte {
+	if !details.IsArray() {
 		return nil
 	}
 	var raw [][]byte
-	for _, item := range details.Array() {
+	details.ForEach(func(_, item ojson.Result) bool {
 		raw = append(raw, []byte(item.Raw))
-	}
-	return reasoningCarrierBlock(raw, nil)
+		return true
+	})
+	return raw
 }
 
 // Claude clients replay thinking signatures verbatim; keep provider metadata opaque.
 // When only reasoning_details are present, encode the legacy JSON array unchanged.
 // When tool_call extra_content (e.g. Google's extra_content.google.thought_signature)
 // is present, wrap both in a backward-compatible carrier object under the same prefix.
-func reasoningCarrierBlock(details [][]byte, extras []toolCallExtraContent) []byte {
+func reasoningCarrierSignature(details [][]byte, extras []toolCallExtraContent) string {
 	if len(details) == 0 && len(extras) == 0 {
-		return nil
+		return ""
 	}
 	var payload []byte
 	if len(extras) == 0 {
@@ -58,15 +56,23 @@ func reasoningCarrierBlock(details [][]byte, extras []toolCallExtraContent) []by
 			items = append(items, item.Bytes())
 		}
 		if len(items) == 0 && len(details) == 0 {
-			return nil
+			return ""
 		}
 		if len(items) > 0 {
 			_ = doc.SetRawBytes("tool_call_extra_content", translatorcommon.JoinRawArray(items))
 		}
 		payload = doc.Bytes()
 	}
+	return reasoningDetailsSignaturePrefix + base64.StdEncoding.EncodeToString(payload)
+}
+
+func reasoningCarrierBlock(details [][]byte, extras []toolCallExtraContent) []byte {
+	sig := reasoningCarrierSignature(details, extras)
+	if sig == "" {
+		return nil
+	}
 	block := ojson.NewDocString(`{"type":"thinking","thinking":".","signature":""}`)
-	_ = block.Set("signature", reasoningDetailsSignaturePrefix+base64.StdEncoding.EncodeToString(payload))
+	_ = block.Set("signature", sig)
 	return block.Bytes()
 }
 
@@ -92,15 +98,16 @@ func decodeReasoningCarrier(signature string) ([]ojson.Result, []toolCallExtraCo
 	}
 	var extras []toolCallExtraContent
 	if ecList := parsed.Get("tool_call_extra_content"); ecList.IsArray() {
-		for _, entry := range ecList.Array() {
+		ecList.ForEach(func(_, entry ojson.Result) bool {
 			ec := entry.Get("extra_content")
 			if ec.Exists() && ec.IsObject() {
 				extras = append(extras, toolCallExtraContent{
 					ID:           entry.Get("id").String(),
-					ExtraContent: bytes.Clone([]byte(ec.Raw)),
+					ExtraContent: []byte(ec.Raw),
 				})
 			}
-		}
+			return true
+		})
 	}
 	if len(details) == 0 && len(extras) == 0 {
 		return nil, nil
@@ -117,7 +124,7 @@ func collectToolCallExtraContents(toolCalls ojson.Result) []toolCallExtraContent
 		if ec := tc.Get("extra_content"); ec.Exists() && ec.IsObject() {
 			extras = append(extras, toolCallExtraContent{
 				ID:           util.SanitizeClaudeToolID(tc.Get("id").String()),
-				ExtraContent: bytes.Clone([]byte(ec.Raw)),
+				ExtraContent: []byte(ec.Raw),
 			})
 		}
 		return true
@@ -143,7 +150,7 @@ func collectAccumulatorExtraContents(accumulators map[int]*ToolCallAccumulator) 
 	return extras
 }
 
-func attachToolCallExtraContents(modelName string, toolCalls []*ojson.Doc, extras []toolCallExtraContent, hasReasoningDetails bool) {
+func attachToolCallExtraContents(isGeminiModel bool, toolCalls []*ojson.Doc, extras []toolCallExtraContent, hasReasoningDetails bool) {
 	if len(toolCalls) == 0 {
 		return
 	}
@@ -179,12 +186,12 @@ func attachToolCallExtraContents(modelName string, toolCalls []*ojson.Doc, extra
 	// Third pass: for Gemini models whose history carries neither extra_content
 	// nor reasoning_details (e.g. non-streaming replies or cross-model switches),
 	// attach Google's documented sentinel so Vertex / AI Studio accepts the replay.
-	if !hasReasoningDetails && strings.Contains(strings.ToLower(modelName), "gemini") {
+	if isGeminiModel && !hasReasoningDetails {
 		for i, tc := range toolCalls {
 			if attached[i] {
 				continue
 			}
-			_ = tc.Set("extra_content.google.thought_signature", geminiSkipThoughtSignature)
+			_ = tc.Set("extra_content.google.thought_signature", sigcompat.GeminiSkipThoughtSignatureValidator)
 		}
 	}
 }

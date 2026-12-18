@@ -42,6 +42,7 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 
 	// Model mapping
 	_ = outDoc.Set("model", modelName)
+	isGeminiModel := sigcompat.SignatureProviderFromModelName(thinking.ParseSuffix(modelName).ModelName) == sigcompat.SignatureProviderGemini
 
 	// Max tokens
 	if maxTokens := root.Get("max_tokens"); maxTokens.Exists() {
@@ -367,7 +368,7 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 
 						// Add tool_calls if present (in same message as content)
 						if hasToolCalls {
-							attachToolCallExtraContents(modelName, toolCallDocs, toolCallExtras, len(reasoningDetails) > 0)
+							attachToolCallExtraContents(isGeminiModel, toolCallDocs, toolCallExtras, len(reasoningDetails) > 0)
 							rawToolCalls := make([][]byte, 0, len(toolCallDocs))
 							for _, tcDoc := range toolCallDocs {
 								rawToolCalls = append(rawToolCalls, tcDoc.Bytes())

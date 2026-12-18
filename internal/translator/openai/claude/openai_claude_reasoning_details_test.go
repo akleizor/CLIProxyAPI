@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 )
 
 // The gateway uses index 0 for both calls, then omits the ID on argument continuations.
@@ -21,6 +22,49 @@ var geminiReasoningDetailsChunks = []string{
 }
 
 const geminiReasoningDetails = `[{"type":"content","text":"Checking.","signature":"content-signature","extra":{"n":9007199254740993}},{"type":"tool","text":"Bash","signature":"AY89..."},{"type":"tool","text":"Read","signature":"read-signature"}]`
+
+func replayAssistantMessage(events []sseEvent) *ojson.Doc {
+	replay := ojson.NewDocString(`{"messages":[{"role":"assistant","content":[]}]}`)
+	var block *ojson.Doc
+	for _, event := range events {
+		payload := ojson.Parse(event.Payload)
+		switch event.Type {
+		case "content_block_start":
+			block = ojson.NewDocString(payload.Get("content_block").Raw)
+		case "content_block_delta":
+			switch payload.Get("delta.type").String() {
+			case "thinking_delta":
+				_ = block.Set("thinking", block.Get("thinking").String()+payload.Get("delta.thinking").String())
+			case "signature_delta":
+				_ = block.Set("signature", block.Get("signature").String()+payload.Get("delta.signature").String())
+			case "text_delta":
+				_ = block.Set("text", block.Get("text").String()+payload.Get("delta.text").String())
+			case "input_json_delta":
+				_ = block.SetRaw("input", payload.Get("delta.partial_json").String())
+			}
+		case "content_block_stop":
+			_ = replay.SetRawBytes("messages.0.content.-1", block.Bytes())
+		}
+	}
+	return replay
+}
+
+type nonStreamConverter struct {
+	name string
+	fn   func([]byte) []byte
+}
+
+func nonStreamConverters() []nonStreamConverter {
+	return []nonStreamConverter{
+		{"nonstream", func(raw []byte) []byte {
+			return ConvertOpenAIResponseToClaudeNonStream(context.Background(), "", nil, nil, raw, nil)
+		}},
+		{"stream-disabled", func(raw []byte) []byte {
+			var state any
+			return ConvertOpenAIResponseToClaude(context.Background(), "", []byte(`{}`), nil, append([]byte("data: "), raw...), &state)[0]
+		}},
+	}
+}
 
 func TestStreaming_ReusedToolIndexIssue646(t *testing.T) {
 	events := runStream(t, streamReq, geminiReasoningDetailsChunks...)
@@ -52,28 +96,7 @@ func TestStreaming_ReusedToolIndexIssue646(t *testing.T) {
 func TestReasoningDetails_StreamReplayIssue646(t *testing.T) {
 	events := runStream(t, streamReq, geminiReasoningDetailsChunks...)
 	assertSequentialContentBlocks(t, events)
-	replay := ojson.NewDocString(`{"messages":[{"role":"assistant","content":[]}]}`)
-	var block *ojson.Doc
-	for _, event := range events {
-		payload := ojson.Parse(event.Payload)
-		switch event.Type {
-		case "content_block_start":
-			block = ojson.NewDocString(payload.Get("content_block").Raw)
-		case "content_block_delta":
-			switch payload.Get("delta.type").String() {
-			case "thinking_delta":
-				_ = block.Set("thinking", block.Get("thinking").String()+payload.Get("delta.thinking").String())
-			case "signature_delta":
-				_ = block.Set("signature", block.Get("signature").String()+payload.Get("delta.signature").String())
-			case "text_delta":
-				_ = block.Set("text", block.Get("text").String()+payload.Get("delta.text").String())
-			case "input_json_delta":
-				_ = block.SetRaw("input", payload.Get("delta.partial_json").String())
-			}
-		case "content_block_stop":
-			_ = replay.SetRawBytes("messages.0.content.-1", block.Bytes())
-		}
-	}
+	replay := replayAssistantMessage(events)
 	out, err := ConvertClaudeRequestToOpenAI("gemini", replay.Bytes(), true)
 	if err != nil {
 		t.Fatal(err)
@@ -87,18 +110,7 @@ func TestReasoningDetails_StreamReplayIssue646(t *testing.T) {
 }
 
 func TestReasoningDetails_NonStreamReplay(t *testing.T) {
-	for _, convert := range []struct {
-		name string
-		fn   func([]byte) []byte
-	}{
-		{"nonstream", func(raw []byte) []byte {
-			return ConvertOpenAIResponseToClaudeNonStream(context.Background(), "", nil, nil, raw, nil)
-		}},
-		{"stream-disabled", func(raw []byte) []byte {
-			var state any
-			return ConvertOpenAIResponseToClaude(context.Background(), "", []byte(`{}`), nil, append([]byte("data: "), raw...), &state)[0]
-		}},
-	} {
+	for _, convert := range nonStreamConverters() {
 		t.Run(convert.name, func(t *testing.T) {
 			raw := ojson.NewDocString(`{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}`)
 			_ = raw.SetRaw("choices.0.message.reasoning_details", geminiReasoningDetails)
@@ -117,13 +129,16 @@ func TestReasoningDetails_NonStreamReplay(t *testing.T) {
 }
 
 func TestReasoningDetails_ReplayValidation(t *testing.T) {
+	carrier := func(payload string) string {
+		return reasoningDetailsSignaturePrefix + base64.StdEncoding.EncodeToString([]byte(payload))
+	}
 	for _, tc := range []struct{ name, role, signature, want string }{
-		{"assistant", "assistant", "cliproxy-reasoning-details:" + base64.StdEncoding.EncodeToString([]byte(geminiReasoningDetails)), geminiReasoningDetails},
-		{"user", "user", "cliproxy-reasoning-details:" + base64.StdEncoding.EncodeToString([]byte(geminiReasoningDetails)), ""},
+		{"assistant", "assistant", carrier(geminiReasoningDetails), geminiReasoningDetails},
+		{"user", "user", carrier(geminiReasoningDetails), ""},
 		{"ordinary-signature", "assistant", "ordinary-signature", ""},
-		{"bad-base64", "assistant", "cliproxy-reasoning-details:!", ""},
-		{"bad-json", "assistant", "cliproxy-reasoning-details:" + base64.StdEncoding.EncodeToString([]byte(`[{`)), ""},
-		{"not-array", "assistant", "cliproxy-reasoning-details:" + base64.StdEncoding.EncodeToString([]byte(`{"signature":"x"}`)), ""},
+		{"bad-base64", "assistant", reasoningDetailsSignaturePrefix + "!", ""},
+		{"bad-json", "assistant", carrier(`[{`), ""},
+		{"not-array", "assistant", carrier(`{"signature":"x"}`), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replay := ojson.NewDocString(`{"messages":[{"content":[{"type":"thinking","thinking":"carrier"},{"type":"text","text":"hello"}]}]}`)
@@ -176,28 +191,7 @@ func TestToolCallExtraContent_StreamAndNonStreamReplay(t *testing.T) {
 	}
 	events := runStream(t, streamReq, streamChunks...)
 	assertSequentialContentBlocks(t, events)
-	replay := ojson.NewDocString(`{"messages":[{"role":"assistant","content":[]}]}`)
-	var block *ojson.Doc
-	for _, event := range events {
-		payload := ojson.Parse(event.Payload)
-		switch event.Type {
-		case "content_block_start":
-			block = ojson.NewDocString(payload.Get("content_block").Raw)
-		case "content_block_delta":
-			switch payload.Get("delta.type").String() {
-			case "thinking_delta":
-				_ = block.Set("thinking", block.Get("thinking").String()+payload.Get("delta.thinking").String())
-			case "signature_delta":
-				_ = block.Set("signature", block.Get("signature").String()+payload.Get("delta.signature").String())
-			case "text_delta":
-				_ = block.Set("text", block.Get("text").String()+payload.Get("delta.text").String())
-			case "input_json_delta":
-				_ = block.SetRaw("input", payload.Get("delta.partial_json").String())
-			}
-		case "content_block_stop":
-			_ = replay.SetRawBytes("messages.0.content.-1", block.Bytes())
-		}
-	}
+	replay := replayAssistantMessage(events)
 
 	out, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", replay.Bytes(), true)
 	if err != nil {
@@ -227,18 +221,7 @@ func TestToolCallExtraContent_StreamAndNonStreamReplay(t *testing.T) {
 
 	// Non-streaming round-trip (both ConvertOpenAIResponseToClaudeNonStream and stream-disabled).
 	rawNonStream := []byte(`{"id":"c1","model":"gemini-2.5-pro","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_bash","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo hi\"}"},"extra_content":{"google":{"thought_signature":"` + bashSig + `"}}}]},"finish_reason":"tool_calls"}]}`)
-	for _, tc := range []struct {
-		name string
-		fn   func([]byte) []byte
-	}{
-		{"nonstream", func(raw []byte) []byte {
-			return ConvertOpenAIResponseToClaudeNonStream(context.Background(), "", nil, nil, raw, nil)
-		}},
-		{"stream-disabled", func(raw []byte) []byte {
-			var state any
-			return ConvertOpenAIResponseToClaude(context.Background(), "", []byte(`{}`), nil, append([]byte("data: "), raw...), &state)[0]
-		}},
-	} {
+	for _, tc := range nonStreamConverters() {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := tc.fn(rawNonStream)
 			req := ojson.NewDocString(`{"messages":[{"role":"assistant"}]}`)
@@ -257,19 +240,23 @@ func TestToolCallExtraContent_StreamAndNonStreamReplay(t *testing.T) {
 func TestToolCallExtraContent_GeminiUnsignedFallbackAndNonGeminiUntouched(t *testing.T) {
 	req := []byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"hi"}]}]}`)
 
-	outGemini, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", req, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := ojson.GetBytes(outGemini, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != geminiSkipThoughtSignature {
-		t.Fatalf("gemini fallback thought_signature = %q, want %q", got, geminiSkipThoughtSignature)
+	for _, geminiModel := range []string{"gemini-2.5-pro", "google/gemini-2.5-pro(high)"} {
+		outGemini, err := ConvertClaudeRequestToOpenAI(geminiModel, req, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ojson.GetBytes(outGemini, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != sigcompat.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("%s: gemini fallback thought_signature = %q, want %q", geminiModel, got, sigcompat.GeminiSkipThoughtSignatureValidator)
+		}
 	}
 
-	outGPT, err := ConvertClaudeRequestToOpenAI("gpt-5.2", req, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ojson.GetBytes(outGPT, "messages.0.tool_calls.0.extra_content").Exists() {
-		t.Fatalf("non-gemini model must not receive extra_content: %s", outGPT)
+	for _, nonGeminiModel := range []string{"gpt-5.2", "gemini-hosted/gpt-5.2"} {
+		outNonGemini, err := ConvertClaudeRequestToOpenAI(nonGeminiModel, req, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ojson.GetBytes(outNonGemini, "messages.0.tool_calls.0.extra_content").Exists() {
+			t.Fatalf("%s: non-gemini model must not receive extra_content: %s", nonGeminiModel, outNonGemini)
+		}
 	}
 }
