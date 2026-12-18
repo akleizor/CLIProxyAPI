@@ -164,3 +164,112 @@ func TestStreaming_NoReasoningDetailsAddsNoSignature(t *testing.T) {
 		}
 	}
 }
+
+func TestToolCallExtraContent_StreamAndNonStreamReplay(t *testing.T) {
+	const bashSig = "AY89a19LTTNjnK9Xr52Aw0QIGTMzx8d3UV75IMuC8=="
+	const readSig = "AY89a19SECOND_SIGNATURE=="
+
+	streamChunks := []string{
+		`{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_bash","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo hi\"}"},"extra_content":{"google":{"thought_signature":"` + bashSig + `"}}}]}}]}`,
+		`{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"/tmp/a\"}"},"extra_content":{"google":{"thought_signature":"` + readSig + `"}}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	}
+	events := runStream(t, streamReq, streamChunks...)
+	assertSequentialContentBlocks(t, events)
+	replay := ojson.NewDocString(`{"messages":[{"role":"assistant","content":[]}]}`)
+	var block *ojson.Doc
+	for _, event := range events {
+		payload := ojson.Parse(event.Payload)
+		switch event.Type {
+		case "content_block_start":
+			block = ojson.NewDocString(payload.Get("content_block").Raw)
+		case "content_block_delta":
+			switch payload.Get("delta.type").String() {
+			case "thinking_delta":
+				_ = block.Set("thinking", block.Get("thinking").String()+payload.Get("delta.thinking").String())
+			case "signature_delta":
+				_ = block.Set("signature", block.Get("signature").String()+payload.Get("delta.signature").String())
+			case "text_delta":
+				_ = block.Set("text", block.Get("text").String()+payload.Get("delta.text").String())
+			case "input_json_delta":
+				_ = block.SetRaw("input", payload.Get("delta.partial_json").String())
+			}
+		case "content_block_stop":
+			_ = replay.SetRawBytes("messages.0.content.-1", block.Bytes())
+		}
+	}
+
+	out, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", replay.Bytes(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ojson.GetBytes(out, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != bashSig {
+		t.Fatalf("tool_calls[0] thought_signature = %q, want %q", got, bashSig)
+	}
+	if got := ojson.GetBytes(out, "messages.0.tool_calls.1.extra_content.google.thought_signature").String(); got != readSig {
+		t.Fatalf("tool_calls[1] thought_signature = %q, want %q", got, readSig)
+	}
+
+	// Positional fallback when an intermediary shim rewrote tool_use IDs.
+	rewritten := ojson.NewDocString(string(replay.Bytes()))
+	_ = rewritten.Set("messages.0.content.0.id", "toolu_shim_1")
+	_ = rewritten.Set("messages.0.content.1.id", "toolu_shim_2")
+	outRewritten, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", rewritten.Bytes(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ojson.GetBytes(outRewritten, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != bashSig {
+		t.Fatalf("rewritten tool_calls[0] thought_signature = %q, want %q", got, bashSig)
+	}
+	if got := ojson.GetBytes(outRewritten, "messages.0.tool_calls.1.extra_content.google.thought_signature").String(); got != readSig {
+		t.Fatalf("rewritten tool_calls[1] thought_signature = %q, want %q", got, readSig)
+	}
+
+	// Non-streaming round-trip (both ConvertOpenAIResponseToClaudeNonStream and stream-disabled).
+	rawNonStream := []byte(`{"id":"c1","model":"gemini-2.5-pro","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_bash","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo hi\"}"},"extra_content":{"google":{"thought_signature":"` + bashSig + `"}}}]},"finish_reason":"tool_calls"}]}`)
+	for _, tc := range []struct {
+		name string
+		fn   func([]byte) []byte
+	}{
+		{"nonstream", func(raw []byte) []byte {
+			return ConvertOpenAIResponseToClaudeNonStream(context.Background(), "", nil, nil, raw, nil)
+		}},
+		{"stream-disabled", func(raw []byte) []byte {
+			var state any
+			return ConvertOpenAIResponseToClaude(context.Background(), "", []byte(`{}`), nil, append([]byte("data: "), raw...), &state)[0]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := tc.fn(rawNonStream)
+			req := ojson.NewDocString(`{"messages":[{"role":"assistant"}]}`)
+			_ = req.SetRaw("messages.0.content", ojson.GetBytes(resp, "content").Raw)
+			outNS, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", req.Bytes(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytes(outNS, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != bashSig {
+				t.Fatalf("%s: thought_signature = %q, want %q", tc.name, got, bashSig)
+			}
+		})
+	}
+}
+
+func TestToolCallExtraContent_GeminiUnsignedFallbackAndNonGeminiUntouched(t *testing.T) {
+	req := []byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"hi"}]}]}`)
+
+	outGemini, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ojson.GetBytes(outGemini, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != geminiSkipThoughtSignature {
+		t.Fatalf("gemini fallback thought_signature = %q, want %q", got, geminiSkipThoughtSignature)
+	}
+
+	outGPT, err := ConvertClaudeRequestToOpenAI("gpt-5.2", req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ojson.GetBytes(outGPT, "messages.0.tool_calls.0.extra_content").Exists() {
+		t.Fatalf("non-gemini model must not receive extra_content: %s", outGPT)
+	}
+}

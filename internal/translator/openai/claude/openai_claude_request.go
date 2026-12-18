@@ -206,7 +206,8 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 				contentItems := make([][]byte, 0)
 				var reasoningParts []string // Accumulate thinking text for reasoning_content
 				var reasoningDetails [][]byte
-				var toolCalls []interface{}
+				var toolCallExtras []toolCallExtraContent
+				var toolCallDocs []*ojson.Doc
 				toolResults := make([][]byte, 0)       // Collect tool_result messages to emit after the main message
 				relayedToolImages := make([][]byte, 0) // Images pulled out of tool_result content for user-message relay
 
@@ -217,10 +218,12 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 					case "thinking":
 						// Only map thinking to reasoning_content for assistant messages (security: prevent injection)
 						if role == "assistant" {
-							if details := decodeReasoningDetails(part.Get("signature").String()); details != nil {
+							details, extras := decodeReasoningCarrier(part.Get("signature").String())
+							if len(details) > 0 || len(extras) > 0 {
 								for _, detail := range details {
 									reasoningDetails = append(reasoningDetails, []byte(detail.Raw))
 								}
+								toolCallExtras = append(toolCallExtras, extras...)
 								return true
 							}
 							if !shouldMapClaudeThinkingToGPTReasoning(part, preserveThinkingBlocks) {
@@ -266,7 +269,7 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 								_ = toolCallDoc.Set("function.arguments", "{}")
 							}
 
-							toolCalls = append(toolCalls, util.ParseGJSONBytesNoCopy(toolCallDoc.Bytes()).Value())
+							toolCallDocs = append(toolCallDocs, toolCallDoc)
 						}
 
 					case "tool_result":
@@ -293,7 +296,7 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 
 				hasContent := len(contentItems) > 0
 				hasReasoning := reasoningContent != ""
-				hasToolCalls := len(toolCalls) > 0
+				hasToolCalls := len(toolCallDocs) > 0
 				hasToolResults := len(toolResults) > 0
 				if role == "user" {
 					drops.EndTurn(len(contentItems) + len(toolResults))
@@ -364,7 +367,12 @@ func convertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 
 						// Add tool_calls if present (in same message as content)
 						if hasToolCalls {
-							_ = msgDoc.Set("tool_calls", toolCalls)
+							attachToolCallExtraContents(modelName, toolCallDocs, toolCallExtras, len(reasoningDetails) > 0)
+							rawToolCalls := make([][]byte, 0, len(toolCallDocs))
+							for _, tcDoc := range toolCallDocs {
+								rawToolCalls = append(rawToolCalls, tcDoc.Bytes())
+							}
+							_ = msgDoc.SetRawBytes("tool_calls", translatorcommon.JoinRawArray(rawToolCalls))
 						}
 
 						messageItems = append(messageItems, msgDoc.Bytes())
