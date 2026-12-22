@@ -150,7 +150,17 @@ func collectAccumulatorExtraContents(accumulators map[int]*ToolCallAccumulator) 
 	return extras
 }
 
-func attachToolCallExtraContents(isGeminiModel bool, toolCalls []*ojson.Doc, extras []toolCallExtraContent, hasReasoningDetails bool) {
+func reasoningDetailsHasToolSignature(details [][]byte) bool {
+	for _, raw := range details {
+		item := ojson.ParseBytes(raw)
+		if item.Get("type").String() == "tool" && strings.TrimSpace(item.Get("signature").String()) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func attachToolCallExtraContents(isGeminiModel bool, toolCalls []*ojson.Doc, extras []toolCallExtraContent, hasToolReasoningSig bool) {
 	if len(toolCalls) == 0 {
 		return
 	}
@@ -184,9 +194,10 @@ func attachToolCallExtraContents(isGeminiModel bool, toolCalls []*ojson.Doc, ext
 	}
 
 	// Third pass: for Gemini models whose history carries neither extra_content
-	// nor reasoning_details (e.g. non-streaming replies or cross-model switches),
-	// attach Google's documented sentinel so Vertex / AI Studio accepts the replay.
-	if isGeminiModel && !hasReasoningDetails {
+	// nor a tool signature in reasoning_details (e.g. non-streaming replies or
+	// cross-model switches from another reasoning model), attach Google's
+	// documented sentinel so Vertex / AI Studio accepts the replay.
+	if isGeminiModel && !hasToolReasoningSig {
 		for i, tc := range toolCalls {
 			if attached[i] {
 				continue

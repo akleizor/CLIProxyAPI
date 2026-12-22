@@ -259,4 +259,16 @@ func TestToolCallExtraContent_GeminiUnsignedFallbackAndNonGeminiUntouched(t *tes
 			t.Fatalf("%s: non-gemini model must not receive extra_content: %s", nonGeminiModel, outNonGemini)
 		}
 	}
+
+	// Cross-model switch from a reasoning model that emitted text-only reasoning_details
+	// (no tool signature) still needs the Gemini fallback sentinel on its tool_calls.
+	textOnlyCarrier := reasoningDetailsSignaturePrefix + base64.StdEncoding.EncodeToString([]byte(`[{"type":"reasoning.text","text":"thinking"}]`))
+	reqTextDetails := []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":".","signature":"` + textOnlyCarrier + `"},{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"hi"}]}]}`)
+	outTextDetails, err := ConvertClaudeRequestToOpenAI("gemini-2.5-pro", reqTextDetails, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ojson.GetBytes(outTextDetails, "messages.0.tool_calls.0.extra_content.google.thought_signature").String(); got != sigcompat.GeminiSkipThoughtSignatureValidator {
+		t.Fatalf("text-only reasoning_details fallback thought_signature = %q, want %q", got, sigcompat.GeminiSkipThoughtSignatureValidator)
+	}
 }
